@@ -1,0 +1,17 @@
+# Inventory outputs contain every sheet name in the org (incl. HR) - keep out of git
+org_inventory/
+profiles/
+*.csv
+smartsheet_sheet_access_summary-Report-*.zip
+__pycache__/
+.env
+sample_export/
+auth/
+
+import_out/
+logs/
+probe_out/
+deck/
+*.docx
+*.pptx
+*.zip
