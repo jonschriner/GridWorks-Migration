@@ -21,12 +21,18 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ui_form_identity import enrich_definition, stats as identity_stats  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "auth" / "smartsheet_state.json"
 VIEWPORT = {"width": 1824, "height": 1068}
 # Headless Edge advertises "HeadlessChrome"; the forms micro-frontend refuses to load for that UA.
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0")
+
+
+SHEETS_DIR = ROOT / "sample_export" / "66900043" / "sheets"  # overridden by run()/enrich from --targets dir
 
 
 class SessionExpired(Exception):
@@ -249,7 +255,20 @@ const fields=[...root.querySelectorAll('[data-client-id=field-wrapper-component]
  const checks=[...w.querySelectorAll('input[type=checkbox]')].map(r=>clean(r.closest('label')?.innerText||r.getAttribute('aria-label')||r.value));
  const heading=w.querySelector('[data-client-id=heading_title]');
  const text=clean(w.innerText);
- return {index:i,label,required,kind:[...new Set(kind)],
+ // Identity hints: stable id-like DOM attributes and React props (column/field ids). Best effort, never throws.
+ const idAttr=/^(data-(?!client-id)[\\w-]*(id|key|uid)|id|name)$/i;
+ const dom_attrs={};
+ for(const e of [w,...w.querySelectorAll('*')].slice(0,60)){for(const a of e.attributes){
+  if(idAttr.test(a.name)&&a.value&&a.value.length<80&&!/^\\d+$/.test(a.name))dom_attrs[a.name]=a.value}}
+ const react={};
+ try{const kf=Object.keys(w).find(k=>k.startsWith('__reactFiber'));let f=kf?w[kf]:null;
+  for(let n=0;f&&n<20;n++,f=f.return){const p=f.memoizedProps;if(p&&typeof p==='object'){
+   for(const k of Object.keys(p)){if(/^(column|field|element|item|source)?_?(id|name|title)$/i.test(k)||/columnid|fieldid|columnname/i.test(k)){
+    const v=p[k];if((typeof v==='string'||typeof v==='number')&&!(k in react))react[k]=v}}}}}catch(e){}
+ const pick=(o,re)=>{const k=Object.keys(o).find(k=>re.test(k));return k?String(o[k]):null};
+ return {index:i,dom_attrs,react_props:react,
+  column_id:pick(react,/column_?id/i),column_name:pick(react,/column_?(name|title)/i),
+  field_id:pick(react,/^(field|element)_?id$/i),dom_id:pick(dom_attrs,/^data-.*(field|element|id)/i),label,required,kind:[...new Set(kind)],
   input:[...new Set([...w.querySelectorAll('input,textarea,select,[role=combobox]')].map(e=>(e.tagName+':'+(e.getAttribute('type')||e.getAttribute('role')||'')).toLowerCase()))],
   options:radios.length?radios:checks,has_logic:!!w.querySelector('[data-client-id=component_logic_source_tag],[data-client-id=component_logic_tag]'),
   is_divider:!!w.querySelector('[data-client-id=divider_line]'),heading:heading?clean(heading.innerText):null,
@@ -299,29 +318,59 @@ if(node){let p=node.parentElement;while(p&&p!==root&&!/^\\s*When/.test(p.innerTe
 return [{text:body.trim(),parts}]}"""
 
 
-def capture_field_logic(page, index):
-    """Select a field, open the Details > Logic tab, and read its rules."""
+# Details > Field tab: the control that says which sheet column the form field maps to.
+DETAILS_JS = """()=>{
+const root=document.querySelector('[data-client-id=forms-ui-builder-wrapper]');
+const clean=t=>(t||'').replace(/\\s+/g,' ').trim();
+const lab=/^(column|field maps to|maps to|mapped to|sheet column)\\s*:?$/i;
+const hit=[...root.querySelectorAll('label,span,div,p,legend')].filter(e=>!e.children.length&&lab.test(clean(e.textContent)));
+for(const h of hit){
+ let p=h;for(let n=0;n<4&&p&&p!==root;n++,p=p.parentElement){
+  const ctl=p.querySelector('input:not([type=checkbox]):not([type=radio]),select,[role=combobox],[role=button],[aria-haspopup]');
+  const v=ctl?clean(ctl.value||ctl.textContent||ctl.getAttribute('aria-label')):'';
+  if(v&&!lab.test(v))return {control:clean(h.textContent),value:v,
+   ids:Object.fromEntries([...p.querySelectorAll('*')].flatMap(e=>[...e.attributes]).filter(a=>/^data-(?!client-id).*(id|key)$/i.test(a.name)).map(a=>[a.name,a.value]))}}}
+return null}"""
+
+
+def capture_field_panel(page, index, want_logic):
+    """Select a field (read-only clicks only) and read its Details 'Column' mapping; if want_logic also its rules."""
+    res = {"details": None, "rules": [], "error": None}
     try:
         w = page.locator('[data-client-id=field-wrapper-component]').nth(index)
         if w.locator("label").count() == 0:
-            return []
+            return res
         real_click(page, w.locator("label").first)
         page.wait_for_timeout(800)
-        tab = page.get_by_role("tab", name="Logic").first
-        if tab.count() == 0:
-            return []
-        tab.click(timeout=5000)
-        page.wait_for_timeout(800)
-        rules = page.evaluate(LOGIC_JS)
-        page.get_by_role("tab", name="Field").first.click(timeout=5000)
-        return rules
+        try:
+            res["details"] = page.evaluate(DETAILS_JS)
+        except Exception as e:
+            res["error"] = "details: " + str(e)[:100]
+        if want_logic:
+            tab = page.get_by_role("tab", name="Logic").first
+            if tab.count():
+                tab.click(timeout=5000)
+                page.wait_for_timeout(800)
+                res["rules"] = page.evaluate(LOGIC_JS)
+                page.get_by_role("tab", name="Field").first.click(timeout=5000)
     except SessionExpired:
         raise
     except Exception as e:
-        return [{"error": str(e)[:150]}]
+        res["error"] = str(e)[:150]
+        if want_logic:
+            res["rules"] = [{"error": res["error"]}]
+    return res
 
 
-def capture_form_definitions(page, count, permalink):
+def sheet_columns(permalink_id):
+    f = SHEETS_DIR / f"{permalink_id}.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")).get("columns")
+    except Exception:
+        return None
+
+
+def capture_form_definitions(page, count, permalink, columns=None):
     defs = []
     for i in range(count):
         d = {"index": i}
@@ -347,8 +396,20 @@ def capture_form_definitions(page, count, permalink):
                 page.wait_for_timeout(1500)
             d.update(page.evaluate(FORM_JS))
             for f in d.get("fields", []):
+                if f.get("is_divider") or not f.get("label"):
+                    continue
+                p = capture_field_panel(page, f["index"], bool(f.get("has_logic")))
                 if f.get("has_logic"):
-                    f["logic_rules"] = capture_field_logic(page, f["index"])
+                    f["logic_rules"] = p["rules"]
+                det = p["details"]
+                if det and det.get("value"):
+                    f["column_name"] = det["value"]
+                    if det["value"].strip().lower() != f["label"].strip().lower():
+                        f["column_label"] = det["value"]  # importer matches columns by column_label first
+                    f["details_ids"] = det.get("ids") or {}
+                if p["error"]:
+                    f["identity_error"] = p["error"]
+            enrich_definition(d, columns)
             page.locator('[data-client-id="tab_Settings"]').click()
             page.wait_for_timeout(1500)
             d["settings"] = page.evaluate(SETTINGS_JS)
@@ -360,7 +421,7 @@ def capture_form_definitions(page, count, permalink):
     return defs
 
 
-def capture_forms(page, permalink):
+def capture_forms(page, permalink, columns=None):
     groups = open_forms_list(page)
     if groups is None:
         return {"forms": [], "note": "no manage forms item"}
@@ -369,7 +430,7 @@ def capture_forms(page, permalink):
         m = re.match(r"(.*?)\s+(\d+)\s+submissions?\s+(Active|Inactive)\s*$", raw)
         forms.append({"name": m.group(1), "submissions": int(m.group(2)), "status": m.group(3), "raw": raw}
                      if m else {"raw": raw})
-    return {"forms": forms, "definitions": capture_form_definitions(page, len(forms), permalink) if forms else []}
+    return {"forms": forms, "definitions": capture_form_definitions(page, len(forms), permalink, columns) if forms else []}
 
 # ---------------------------------------------------------------- orchestration
 def capture_sheet(page, sid, name, permalink):
@@ -379,7 +440,7 @@ def capture_sheet(page, sid, name, permalink):
         try:
             if key != "cf":
                 open_sheet(page, permalink)
-            r = fn(page, permalink) if key == "forms" else fn(page)
+            r = fn(page, permalink, sheet_columns(sid)) if key == "forms" else fn(page)
         except SessionExpired:
             raise
         except Exception as e:  # keep partial results
@@ -473,7 +534,33 @@ def main():
     r.add_argument("--limit", type=int, default=0)
     r.add_argument("--retries", type=int, default=3)
     r.add_argument("--shard", help="k/n: process every n-th pending sheet starting at k (run n workers in parallel)")
+    e = sub.add_parser("enrich", help="offline: add field/rule identities to existing captures (no browser)")
+    e.add_argument("--captures", required=True, help="dir with ui_capture_*.json")
+    e.add_argument("--sheets", help="dir with API sheet JSON (columns); default <captures>/../sheets")
+    e.add_argument("--write", action="store_true", help="rewrite the capture files (default: dry run, stats only)")
     a = ap.parse_args()
+    if a.cmd == "enrich":
+        cap = Path(a.captures)
+        sheets = Path(a.sheets) if a.sheets else cap.parent / "sheets"
+        defs = []
+        for f in sorted(cap.glob("ui_capture_*.json")):
+            d = json.loads(f.read_text(encoding="utf-8"))
+            if not d.get("form_definitions"):
+                continue
+            try:
+                cols = json.loads((sheets / f"{d['sheet_id']}.json").read_text(encoding="utf-8")).get("columns")
+            except Exception:
+                cols = None
+            for fd in d["form_definitions"]:
+                enrich_definition(fd, cols)
+            defs += d["form_definitions"]
+            if a.write:
+                f.write_text(json.dumps(d, indent=1), encoding="utf-8")
+        print(json.dumps(identity_stats(defs)))
+        return 0
+    global SHEETS_DIR
+    if a.cmd == "run":
+        SHEETS_DIR = Path(a.targets).parent / "sheets"
     if a.cmd == "targets":
         build_targets(a.workspace_id, Path(a.root) / a.workspace_id)
         return 0
