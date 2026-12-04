@@ -33,6 +33,13 @@ SUPPORTED_FUNCS = {
     "IF", "IFERROR", "ISERROR", "CHILDREN", "PARENT", "HASCHILDREN", "TODAY", "SUM", "AVG", "AVERAGE",
     "MIN", "MAX", "COUNT", "CALCPERCENT", "AND", "OR", "NOT", "ISBLANK", "ROUND", "ABS", "INT",
     "NETDAYS", "DATE", "LEN", "UPPER", "LOWER",
+    "INDEX", "MATCH", "VLOOKUP", "COLLECT", "COUNTIF", "COUNTIFS", "SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS",
+    "JOIN", "SUBSTITUTE", "ISEVEN", "ISODD", "ISNUMBER", "ISTEXT", "ISDATE", "ISBOOLEAN", "CONTAINS", "HAS",
+    "COUNTM", "VALUE", "DAY", "MONTH", "YEAR", "WEEKDAY", "WEEKNUMBER", "YEARDAY", "DATEONLY", "NETWORKDAYS",
+    "WORKDAY", "LEFT", "RIGHT", "MID", "FIND", "SEARCH", "PROPER", "TRIM", "CLEAN", "CHAR", "CODE",
+    "CONCATENATE", "REPLACE", "EXACT", "ROUNDUP", "ROUNDDOWN", "MOD", "SQRT", "POWER", "LN", "LOG", "EXP",
+    "SIGN", "CEILING", "FLOOR", "MEDIAN", "STDEV", "STDEVP", "PRODUCT", "LARGE", "SMALL", "COUNTA",
+    "ANCESTORS", "SIBLINGS", "DESCENDANTS",
 }
 ROLE_MAP = {"VIEWER": "viewer", "COMMENTER": "commenter", "EDITOR": "editor", "EDITOR_SHARE": "editor",
             "ADMIN": "admin", "OWNER": "owner"}
@@ -81,23 +88,30 @@ def bracket_bare_columns(s, titles):
     return "".join(out)
 
 
-def translate_formula(f, titles=()):
+def translate_formula(f, titles=(), xrefs=()):
     """Smartsheet formula -> GridWorks formula, or (None, reason) when GridWorks cannot run it."""
     if not f:
         return None, "empty"
     s = re.sub(r"\]@(row|cell)\b", "]", f.lstrip("="))
     s = re.sub(r"@(row|cell)\b", "", s)
+    names = []
+    if "{" in s:
+        # Mask {Sheet - Column} references so column bracketing and the function scan ignore their text.
+        def mask(m):
+            names.append(m.group(1))
+            return "{#%d}" % (len(names) - 1)
+        s = re.sub(r"\{([^{}]*)\}", mask, s)
+        missing = [n for n in names if n.lower() not in {x.lower() for x in xrefs}]
+        if missing or "{" in re.sub(r"\{#\d+\}", "", s):
+            return None, "cross-sheet reference to a sheet outside this import: " + ", ".join(missing or ["?"])
     if titles:
         s = bracket_bare_columns(s, titles)
-    if "{" in s:
-        return None, "cross-sheet reference"
     if "@" in s:
         return None, "unsupported @ reference"
-    if re.search(r"\]\s*:\s*\[", s) or re.search(r"\b[A-Za-z_]\w*\s*:\s*[A-Za-z_]\w*\b(?![^\[]*\])", re.sub(r"\[[^\]]*\]", "[]", s)):
-        return None, "range reference"
-    bad = sorted({fn for fn in re.findall(r"\b([A-Z][A-Z0-9_.]*)\s*\(", re.sub(r'"[^"]*"|\[[^\]]*\]', "", s))} - SUPPORTED_FUNCS)
+    bad = sorted({fn for fn in re.findall(r"\b([A-Z][A-Z0-9_.]*)\s*\(", re.sub(r'"[^"]*"|\[[^\]]*\]|\{[^}]*\}', "", s))} - SUPPORTED_FUNCS)
     if bad:
         return None, "unsupported function(s): " + ", ".join(bad)
+    s = re.sub(r"\{#(\d+)\}", lambda m: "{" + names[int(m.group(1))] + "}", s)
     return s, None
 
 
@@ -176,12 +190,26 @@ def main():
                    f"{q(ws_id)}, {q(sheet_uuid)}, {q(name)}, {qj(payload)})")
         stats["artifact_" + kind] += 1
 
+    imported_cols = {}
+    for sf in sheet_files:
+        dd = load(sf)
+        imported_cols[str(dd["id"])] = [c["id"] for c in dd["columns"]]
+
     for sf in sheet_files:
         d = load(sf)
         sid = str(d["id"])
         sheet_id = uid("sheet", sid)
         owner = user(d.get("owner")) or owner0
         cols_src = d["columns"]
+        # Smartsheet cross-sheet references become named xrefs, but only when the source sheet and columns are imported too.
+        xref_rows = {}
+        for xr in d.get("crossSheetReferences") or []:
+            src_cols = imported_cols.get(str(xr.get("sourceSheetId")))
+            if not src_cols or xr.get("startColumnId") not in src_cols or xr.get("endColumnId") not in src_cols:
+                continue
+            a_i, b_i = sorted((src_cols.index(xr["startColumnId"]), src_cols.index(xr["endColumnId"])))
+            xref_rows[xr["name"]] = (uid("xref", f"{sid}:{xr['id']}"), uid("sheet", xr["sourceSheetId"]),
+                                     [uid("column", f"{xr['sourceSheetId']}:{c}") for c in src_cols[a_i:b_i + 1]])
         rows_src = sorted(d["rows"], key=lambda r: r.get("rowNumber", 0))
         # ---- columns
         vals_by_col = defaultdict(list)
@@ -208,11 +236,12 @@ def main():
                     ssmeta[k] = c[k]
             if c.get("formula"):
                 ssmeta["formula"] = c["formula"]
-                tf, why = translate_formula(c["formula"], titles)
+                tf, why = translate_formula(c["formula"], titles, xref_rows)
                 if tf:
                     gw, formula = "formula", tf
                     options["format"] = "number" if c["type"] == "TEXT_NUMBER" else "date" if c["type"] in ("DATE", "DATETIME") else "text"
                     stats["column_formulas_translated"] += 1
+                    rep["translated_formulas"].append({"sheet": d["name"], "columns": titles, "xrefs": list(xref_rows), "formula": tf})
                 else:
                     rep["column_formulas_not_translated"].append(
                         {"sheet": d["name"], "column": c["title"], "formula": c["formula"], "reason": why})
@@ -249,6 +278,13 @@ def main():
                    + ",\n  ".join(sql_cols)
                    + "\nON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, type = EXCLUDED.type, options = EXCLUDED.options, "
                      "formula = EXCLUDED.formula, position = EXCLUDED.position, width = EXCLUDED.width, is_primary = EXCLUDED.is_primary;")
+        if xref_rows:
+            sql.append("INSERT INTO sheet_xrefs (id, sheet_id, name, source_sheet_id, source_column_ids, created_by) VALUES\n  "
+                       + ",\n  ".join(f"({q(i)}, {q(sheet_id)}, {q(n)}, {q(s)}, {qj(cs)}, {q(owner)})"
+                                      for n, (i, s, cs) in xref_rows.items())
+                       + "\nON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, source_sheet_id = EXCLUDED.source_sheet_id, "
+                         "source_column_ids = EXCLUDED.source_column_ids;")
+            stats["xrefs"] += len(xref_rows)
         # ---- rows
         row_uuid = {r["id"]: uid("row", f"{sid}:{r['id']}") for r in rows_src}
         row_sql, cell_formats, fmt_palette = [], {}, {}
@@ -260,7 +296,7 @@ def main():
                     continue
                 fm = c.get("formula")
                 if fm and str(fm).startswith("="):
-                    tf, why = translate_formula(fm, titles)
+                    tf, why = translate_formula(fm, titles, xref_rows)
                     if tf:
                         cells[cid] = "=" + tf
                         stats["cell_formulas_translated"] += 1
@@ -433,6 +469,9 @@ CREATE INDEX IF NOT EXISTS ix_import_artifacts_sheet ON import_artifacts (sheet_
                      + ",\n  ".join(art[i:i + 25])
                      + "\nON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, imported_at = CURRENT_TIMESTAMP;\n")
         fh.write("COMMIT;\n")
+    with open(os.path.join(out, "formula_check.json"), "w", encoding="utf-8") as fh:
+        json.dump({"translated": rep.pop("translated_formulas", []), "untranslated": rep["column_formulas_not_translated"]},
+                  fh, ensure_ascii=False)
     report = {"counts": dict(stats), "issues": {k: {"count": len(v), "sample": v[:15]} for k, v in rep.items()}}
     with open(os.path.join(out, "dry_run_report.json"), "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, ensure_ascii=False)
