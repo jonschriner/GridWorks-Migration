@@ -16,6 +16,7 @@ Offline and read-only with respect to Smartsheet.
 """
 import argparse
 import csv
+import datetime
 import glob
 import json
 import os
@@ -133,6 +134,9 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--internal-domains", default="hdrinc.com")
     ap.add_argument("--no-files", action="store_true", help="do not copy attachment files")
+    ap.add_argument("--workspace-admin", action="append", default=[], metavar="EMAIL",
+                    help="grant this user workspace-level owner (repeatable); Smartsheet workspace shares are not "
+                         "always readable, and without one nobody can add sheets to the imported workspace")
     a = ap.parse_args()
     src = a.src or os.path.join("sample_export", a.workspace_id)
     out = a.out or os.path.join("import_out", a.workspace_id)
@@ -162,6 +166,10 @@ def main():
     sql.append(f"INSERT INTO workspaces (id, name, created_by) VALUES ({q(ws_id)}, {q(ws_name)}, {q(owner0)}) "
                "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;")
     ws_shares = {}
+    for em in a.workspace_admin:
+        em = user(em)
+        if em:
+            ws_shares[em] = ("owner", users[em][1], datetime.datetime.now(datetime.timezone.utc).isoformat())
 
     def art_row(kind, source_id, name, payload, sheet_uuid=None):
         art.append(f"({q(uid('artifact', f'{kind}:{source_id}:{name}'))}, {q(kind)}, {q(str(source_id))}, "
