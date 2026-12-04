@@ -26,6 +26,8 @@ import uuid
 from collections import Counter, defaultdict
 
 NS = uuid.UUID("6f1d2c1e-5b1a-4c55-9a53-0d6a6e0c9a11")
+# Identifier-style numeric columns (project numbers, IDs) must not show thousands separators.
+ID_LIKE_NAME = re.compile(r"(\bnumber|\bno\.?|\bid|#)\s*$|^\s*id\b", re.IGNORECASE)
 SUPPORTED_FUNCS = {
     "IF", "IFERROR", "ISERROR", "CHILDREN", "PARENT", "HASCHILDREN", "TODAY", "SUM", "AVG", "AVERAGE",
     "MIN", "MAX", "COUNT", "CALCPERCENT", "AND", "OR", "NOT", "ISBLANK", "ROUND", "ABS", "INT",
@@ -206,6 +208,8 @@ def main():
                 else:
                     rep["column_formulas_not_translated"].append(
                         {"sheet": d["name"], "column": c["title"], "formula": c["formula"], "reason": why})
+            if (gw == "number" or options.get("format") == "number") and ID_LIKE_NAME.search(c.get("title") or ""):
+                options["noSeparators"] = True
             options["smartsheet"] = ssmeta
             name = (c["title"] or f"Column {i + 1}").strip() or f"Column {i + 1}"
             base, n = name, 2
